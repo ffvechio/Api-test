@@ -1,0 +1,5 @@
+robotframework==7.0.1
+robotframework-requests==0.9.6
+robotframework-metrics==3.7.0
+requests==2.31.0
+flask>=3.0.0

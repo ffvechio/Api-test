@@ -1,0 +1,217 @@
+name: 🤖 API Test Automation - ServeRest
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - develop
+      - "claude/**"
+  pull_request:
+    branches:
+      - main
+      - master
+  schedule:
+    # Executa automaticamente de segunda a sexta às 06:00 UTC (03:00 BRT)
+    - cron: "0 6 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: "Tags dos testes (ex: smoke, crud, POST)"
+        required: false
+        default: ""
+      use_mock:
+        description: "Usar servidor mock em vez das APIs reais?"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+env:
+  PYTHON_VERSION: "3.11"
+  REPORTS_DIR: reports
+  MOCK_PORT: 8000
+
+jobs:
+  # ──────────────────────────────────────────────────────────────────────────
+  # JOB 1: Validação de sintaxe (dry-run sem chamadas HTTP)
+  # ──────────────────────────────────────────────────────────────────────────
+  lint:
+    name: 🔍 Lint & Dry-Run
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Instalar dependências
+        run: pip install -r requirements.txt
+
+      - name: Verificar sintaxe dos arquivos Robot (dry-run)
+        run: python -m robot --dryrun --outputdir /tmp/dryrun tests/
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # JOB 2: Execução dos testes
+  # ──────────────────────────────────────────────────────────────────────────
+  test:
+    name: 🧪 Executar Testes
+    runs-on: ubuntu-latest
+    needs: lint
+
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Instalar dependências
+        run: pip install -r requirements.txt
+
+      - name: Criar diretório de relatórios
+        run: mkdir -p ${{ env.REPORTS_DIR }}
+
+      - name: Verificar disponibilidade das APIs reais
+        id: api_check
+        run: |
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 https://serverest.dev/usuarios)
+          if [ "$STATUS" = "200" ] && [ "${{ github.event.inputs.use_mock }}" != "true" ]; then
+            echo "use_mock=false" >> $GITHUB_OUTPUT
+            echo "✅ APIs reais acessíveis — executando contra ServeRest e JSONPlaceholder"
+          else
+            echo "use_mock=true" >> $GITHUB_OUTPUT
+            echo "⚠️  APIs reais indisponíveis ou modo mock solicitado — usando servidor mock local"
+          fi
+
+      - name: Iniciar servidor mock (se necessário)
+        if: steps.api_check.outputs.use_mock == 'true'
+        run: |
+          python mock/mock_server.py &
+          echo $! > /tmp/mock_server.pid
+          sleep 2
+          curl -sf http://localhost:${{ env.MOCK_PORT }}/usuarios && echo "✅ Mock server respondendo"
+
+      - name: Configurar URLs de teste
+        id: set_urls
+        run: |
+          if [ "${{ steps.api_check.outputs.use_mock }}" = "true" ]; then
+            echo "BASE_URL=http://localhost:${{ env.MOCK_PORT }}" >> $GITHUB_ENV
+            echo "PATCH_BASE_URL=http://localhost:${{ env.MOCK_PORT }}" >> $GITHUB_ENV
+            echo "🔗 Usando mock: http://localhost:${{ env.MOCK_PORT }}"
+          else
+            echo "BASE_URL=https://serverest.dev" >> $GITHUB_ENV
+            echo "PATCH_BASE_URL=https://jsonplaceholder.typicode.com" >> $GITHUB_ENV
+            echo "🔗 Usando APIs reais"
+          fi
+
+      - name: Executar testes Robot Framework
+        id: robot_tests
+        run: |
+          TAGS_ARG=""
+          if [ -n "${{ github.event.inputs.tags }}" ]; then
+            TAGS_ARG="--include ${{ github.event.inputs.tags }}"
+          fi
+
+          python -m robot \
+            --outputdir   ${{ env.REPORTS_DIR }} \
+            --report      report.html \
+            --log         log.html \
+            --output      output.xml \
+            --loglevel    INFO \
+            --consolecolors on \
+            --reporttitle "API Test Report - ServeRest" \
+            --logtitle    "API Test Log - ServeRest" \
+            $TAGS_ARG \
+            tests/
+        continue-on-error: true
+
+      - name: Parar servidor mock
+        if: steps.api_check.outputs.use_mock == 'true' && always()
+        run: |
+          if [ -f /tmp/mock_server.pid ]; then
+            kill $(cat /tmp/mock_server.pid) 2>/dev/null || true
+          fi
+
+      - name: Gerar dashboard de métricas
+        if: always()
+        run: |
+          robotmetrics \
+            -I ${{ env.REPORTS_DIR }} \
+            -O output.xml \
+            -M dashboard.html \
+            -t True \
+            -d True
+        continue-on-error: true
+
+      - name: Publicar sumário dos resultados no GitHub
+        if: always()
+        run: |
+          python - <<'EOF'
+          import xml.etree.ElementTree as ET, sys, os
+
+          reports_dir = "${{ env.REPORTS_DIR }}"
+          xml_path = os.path.join(reports_dir, "output.xml")
+
+          if not os.path.exists(xml_path):
+              print("⚠️  output.xml não encontrado — testes não foram executados.")
+              sys.exit(0)
+
+          tree = ET.parse(xml_path)
+          root = tree.getroot()
+          stats = root.find(".//statistics/total/stat")
+
+          if stats is None:
+              print("⚠️  Estatísticas não encontradas no output.xml")
+              sys.exit(0)
+
+          passed = int(stats.get("pass", 0))
+          failed = int(stats.get("fail", 0))
+          total  = passed + failed
+          rate   = round(passed / total * 100) if total > 0 else 0
+
+          summary = f"""## 📊 Resultado dos Testes — API ServeRest
+
+          | Métrica        | Valor       |
+          |----------------|-------------|
+          | ✅ Passou       | {passed}    |
+          | ❌ Falhou       | {failed}    |
+          | 📋 Total        | {total}     |
+          | 📈 Taxa Sucesso | {rate}%     |
+
+          {'🎉 **Todos os testes passaram!**' if failed == 0 else f'⚠️ **{failed} teste(s) falharam** — verifique o log para detalhes.'}
+
+          > Relatórios completos disponíveis nos **Artifacts** desta execução.
+          """
+
+          print(summary)
+
+          summary_file = os.environ.get("GITHUB_STEP_SUMMARY", "/dev/null")
+          with open(summary_file, "a") as f:
+              f.write(summary)
+
+          sys.exit(1 if failed > 0 else 0)
+          EOF
+        continue-on-error: true
+
+      - name: Upload dos relatórios como artefato
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-reports-${{ github.run_number }}
+          path: ${{ env.REPORTS_DIR }}/
+          retention-days: 30
+
+      - name: Falhar o job se houver testes com erro
+        if: steps.robot_tests.outcome == 'failure'
+        run: exit 1

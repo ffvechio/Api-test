@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# Robot Framework / Reports
+reports/*.xml
+reports/*.html
+reports/*.log
+pabot_results/
+.pabot_work/
+
+# OS
+.DS_Store
+*.swp
